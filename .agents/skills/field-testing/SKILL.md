@@ -299,6 +299,8 @@ The product performs the real signup and email-verification flow: allauth create
 
 The cloud API's `field_test_account` Django management command deliberately cannot create or verify users. It owns only the two exceptional lifecycle operations:
 
+On a machine where `openbase` is the Openbase v2 command (it has no `run`), every `openbase run …` below means the cloud CLI: `uvx --from openbase-cli openbase run --memory 1024 -a <app> -- python manage.py field_test_account …`.
+
 - **`--destroy EMAIL`** deletes the account through the canonical cascade. It is idempotent when the user is absent and is used before a reused identity and after every run.
 - **`--mock-payment EMAIL`** grants paid entitlement after real verification via a purely local `payment.Subscription` row at the normal default-tier cap—no payment-provider call or charge. Run it for every full field test because the mandatory Super Agent gate is paid-feature scope and a realistic agent context can make the free plan's conservative next-request reservation exceed the remaining allowance before the settled spend reaches the displayed cap.
 
