@@ -1,0 +1,530 @@
+#!/usr/bin/env python3
+"""Reach a paired iPhone that is on another network, so `xcrun devicectl` and
+Xcode can install to it as if it were on this Mac's network.
+
+    scripts/phone-bridge capture --host VPN_ADDRESS [--device NAME|UDID]
+    scripts/phone-bridge up      [--device NAME|UDID] [--ready-file PATH]
+    scripts/phone-bridge probe   [--device NAME|UDID]
+    scripts/phone-bridge status
+
+Why it is needed: since iOS 17 the Mac finds a phone only through Bonjour
+(`_remotepairing._tcp`), which stays on the local network. A VPN such as
+Tailscale or Openbase VPN routes packets to the phone but carries no Bonjour,
+so an away phone is "unavailable" even though its pairing port answers on its
+VPN address. The Mac also ties its connection to the interface the record was
+found on and checks that the address answers there, so advertising the VPN
+address, or a loopback address, does not work.
+
+What it does: `capture` saves the phone's Bonjour record once, while the phone
+is on this Mac's network, with the VPN address to reach it at. `up` publishes
+that record again with this Mac's own LAN address as the destination and
+relays the connections it receives to the phone's VPN address: the pairing
+port, and each tunnel port the phone hands out (read from remotepairingd's
+log; the ports count upward, so a few ahead are opened each time). Pairing and
+encryption stay end to end between the Mac and the phone; the relay copies
+bytes. It runs until interrupted, accepts connections from this Mac only, and
+leaves nothing behind when it stops. `scripts/ship-to-phone ios` starts it by
+itself when the phone is away.
+
+Limits: the phone must be joined to some Wi-Fi with its VPN connected when a
+session starts (iOS stops the pairing service on cellular alone), and must
+have been paired with this Mac before. This relies on Apple behaviour that is
+not documented and can change with an OS or Xcode release.
+
+State lives outside the repository, in OPENBASE_PHONE_BRIDGE_HOME (default
+~/Library/Application Support/openbase-phone-bridge).
+"""
+
+import argparse
+import asyncio
+import fcntl
+import json
+import os
+import re
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+SERVICE = "_remotepairing._tcp"
+LABEL = "openbase-phone-bridge"
+FIRST_PAIRING_PORT = 49152
+PAIRING_PORT_SPAN = 20
+TUNNEL_PORTS_AHEAD = 16
+LOG = "/usr/bin/log"
+STATE = Path(os.environ.get("OPENBASE_PHONE_BRIDGE_HOME") or Path.home() / "Library/Application Support" / LABEL)
+
+ADVERT_RE = re.compile(r"Resolved bonjour advert ([0-9A-Fa-f-]{36}) to identity associated with udid (\S+)")
+ENDPOINT_RE = re.compile(r"Got tunnel endpoint: '([0-9.]+)(?:%[^':]*)?:(\d+)'")
+ZONE_RE = re.compile(r"^(\S+)\._remotepairing\._tcp\s+(SRV|TXT)\s+(.*)$")
+
+
+def say(message):
+    print(f"[{time.strftime('%H:%M:%S')}] {message}", flush=True)
+
+
+def fail(message):
+    print(f"phone-bridge: {message}", file=sys.stderr)
+    sys.exit(1)
+
+
+# --- devices and saved records -------------------------------------------------
+
+
+def paired_iphones():
+    """Physical iOS devices paired with this Mac, as devicectl lists them."""
+    with tempfile.TemporaryDirectory() as tmp:
+        out = Path(tmp) / "devices.json"
+        subprocess.run(
+            ["xcrun", "devicectl", "list", "devices", "--json-output", str(out)],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        listed = json.loads(out.read_text())["result"]["devices"]
+    phones = []
+    for device in listed:
+        hardware = device.get("hardwareProperties", {})
+        connection = device.get("connectionProperties", {})
+        if hardware.get("platform") != "iOS" or hardware.get("reality") != "physical":
+            continue
+        if connection.get("pairingState") != "paired":
+            continue
+        phones.append(
+            {
+                "udid": hardware["udid"],
+                "identifier": device["identifier"],
+                "name": device["deviceProperties"]["name"],
+                "reachable": connection.get("tunnelState") != "unavailable",
+            }
+        )
+    return phones
+
+
+def matches(phone, want):
+    want = want.lower()
+    return want in (phone["udid"].lower(), phone.get("identifier", "").lower()) or want in phone["name"].lower()
+
+
+def profile_path(udid):
+    return STATE / f"{udid}.json"
+
+
+def saved_profiles():
+    return [json.loads(path.read_text()) for path in sorted(STATE.glob("*.json"))]
+
+
+def pick_profile(want):
+    profiles = [p for p in saved_profiles() if not want or matches(p, want)]
+    if len(profiles) != 1:
+        names = ", ".join(f"{p['name']} ({p['udid']})" for p in profiles) or "none"
+        fail(f"saved phones matching {want or 'any'}: {names}; run `capture` first or pass --device")
+    return profiles[0]
+
+
+def save_profile(profile):
+    STATE.mkdir(parents=True, exist_ok=True)
+    path = profile_path(profile["udid"])
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(profile, indent=2) + "\n")
+    tmp.replace(path)
+
+
+# --- Bonjour ---------------------------------------------------------------------
+
+
+def recent_adverts(udid):
+    """Bonjour instance names remotepairingd matched to this phone, newest first."""
+    shown = subprocess.run(
+        [
+            LOG, "show", "--last", "30m", "--info", "--style", "compact", "--predicate",
+            f'process == "remotepairingd" AND eventMessage CONTAINS "Resolved bonjour advert" '
+            f'AND eventMessage CONTAINS "{udid}"',
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
+    seen = []
+    for instance, _ in reversed(ADVERT_RE.findall(shown)):
+        if instance not in seen:
+            seen.append(instance)
+    return seen
+
+
+def parse_zone(dump):
+    """`dns-sd -Z` output -> {instance: {"host", "port", "txt"}}."""
+    records = {}
+    for line in dump.splitlines():
+        found = ZONE_RE.match(line.strip())
+        if not found:
+            continue
+        instance, kind, rest = found.groups()
+        record = records.setdefault(instance, {})
+        if kind == "SRV":
+            fields = rest.split()
+            record["port"], record["host"] = int(fields[2]), fields[3].rstrip(".")
+        else:
+            pairs = (item.split("=", 1) for item in re.findall(r'"((?:[^"\\]|\\.)*)"', rest))
+            record["txt"] = {pair[0]: pair[1] for pair in pairs if len(pair) == 2}
+    return {name: r for name, r in records.items() if {"host", "port", "txt"} <= r.keys()}
+
+
+def advertised_records(seconds=3):
+    browse = subprocess.Popen(
+        ["dns-sd", "-Z", SERVICE, "local."], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True
+    )
+    time.sleep(seconds)
+    browse.terminate()
+    return parse_zone(browse.communicate()[0])
+
+
+# --- network ---------------------------------------------------------------------
+
+
+def lan_interface():
+    """The interface of the default route and this Mac's IPv4 address on it."""
+    route = subprocess.run(["route", "-n", "get", "default"], check=True, capture_output=True, text=True).stdout
+    found = re.search(r"interface:\s*(\S+)", route)
+    if not found:
+        fail("this Mac has no default route")
+    name = found.group(1)
+    address = subprocess.run(["ipconfig", "getifaddr", name], capture_output=True, text=True).stdout.strip()
+    if not address:
+        fail(f"{name} has no IPv4 address")
+    return name, address
+
+
+def answers(host, port, timeout=5):
+    try:
+        socket.create_connection((host, port), timeout=timeout).close()
+    except OSError:
+        return False
+    return True
+
+
+def find_pairing_port(profile):
+    """The phone's pairing port on its VPN address: the saved one, else the first
+    nearby port that answers (the port can move when the phone restarts)."""
+    saved = profile["record"]["port"]
+    nearby = range(FIRST_PAIRING_PORT, FIRST_PAIRING_PORT + PAIRING_PORT_SPAN + 1)
+    for port in [saved] + [p for p in nearby if p != saved]:
+        if answers(profile["host"], port, timeout=5 if port == saved else 1):
+            return port
+    return None
+
+
+UNREACHABLE = (
+    "{name} does not answer at {host}. It must be joined to a Wi-Fi network (cellular "
+    "alone is not enough) with its VPN connected; unlocking it and opening the VPN app helps."
+)
+
+
+# --- the bridge --------------------------------------------------------------------
+
+
+class Relay:
+    """Listens on this Mac's LAN address and copies each connection to the same
+    port on the phone's VPN address. Takes connections from this Mac only."""
+
+    def __init__(self, lan_ip, phone_host):
+        self.lan_ip, self.phone_host = lan_ip, phone_host
+        self.servers = {}
+        self.accepted = 0
+
+    async def listen(self, port, phone_port=None):
+        if port in self.servers:
+            return True
+        try:
+            server = await asyncio.start_server(
+                lambda reader, writer: self.handle(reader, writer, phone_port or port), self.lan_ip, port
+            )
+        except OSError:
+            return False  # taken by another program; the caller picks another port or goes without
+        self.servers[port] = server
+        return True
+
+    async def handle(self, reader, writer, phone_port):
+        peer = writer.get_extra_info("peername")[0]
+        if peer != self.lan_ip:
+            say(f"refused a connection from {peer}")
+            writer.transport.abort()
+            return
+        self.accepted += 1
+        try:
+            phone_reader, phone_writer = await asyncio.wait_for(
+                asyncio.open_connection(self.phone_host, phone_port), 10
+            )
+        except (OSError, asyncio.TimeoutError) as error:
+            say(f"port {phone_port}: the phone did not answer ({error or type(error).__name__})")
+            writer.transport.abort()
+            return
+        say(f"port {phone_port}: connected")
+        copies = [
+            asyncio.ensure_future(copy(reader, phone_writer)),
+            asyncio.ensure_future(copy(phone_reader, writer)),
+        ]
+        try:
+            await asyncio.gather(*copies)
+        except OSError:
+            pass  # a reset on either side ends the connection
+        finally:
+            for task in copies:
+                task.cancel()
+            writer.transport.abort()
+            phone_writer.transport.abort()
+            say(f"port {phone_port}: closed")
+
+    def close(self):
+        for server in self.servers.values():
+            server.close()
+
+
+async def copy(reader, writer):
+    while True:
+        data = await reader.read(65536)
+        if not data:
+            break
+        writer.write(data)
+        await writer.drain()
+    if writer.can_write_eof():
+        writer.write_eof()
+
+
+async def watch_tunnel_ports(relay, profile):
+    """Open relays for each tunnel port remotepairingd is told to use on our
+    address, and for the next few: the phone's ports count upward, and the Mac
+    connects sooner than a relay opened only then could accept."""
+    stream = await asyncio.create_subprocess_exec(
+        LOG, "stream", "--info", "--style", "compact", "--predicate",
+        'process == "remotepairingd" AND eventMessage CONTAINS "Got tunnel endpoint"',
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.DEVNULL,
+    )
+    try:
+        async for raw in stream.stdout:
+            found = ENDPOINT_RE.search(raw.decode(errors="replace"))
+            if not found or found.group(1) != relay.lan_ip:
+                continue
+            port = int(found.group(2))
+            await open_tunnel_ports(relay, port)
+            profile["last_tunnel_port"] = port
+            save_profile(profile)
+        raise RuntimeError("`log stream` stopped; tunnel ports can no longer be followed")
+    finally:
+        if stream.returncode is None:
+            stream.terminate()
+
+
+async def open_tunnel_ports(relay, first):
+    for port in range(first, first + TUNNEL_PORTS_AHEAD + 1):
+        await relay.listen(port)
+
+
+async def device_connects(udid):
+    """Ask CoreDevice for a tunnel to the phone; true when it gets one."""
+    with tempfile.TemporaryDirectory() as tmp:
+        out = Path(tmp) / "details.json"
+        details = await asyncio.create_subprocess_exec(
+            "xcrun", "devicectl", "device", "info", "details", "--device", udid,
+            "--timeout", "20", "--json-output", str(out),
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        if await details.wait() != 0 or not out.exists():
+            return False
+        connection = json.loads(out.read_text()).get("result", {}).get("connectionProperties", {})
+    return connection.get("tunnelState") == "connected"
+
+
+async def run_bridge(profile, args):
+    name, udid, record = profile["name"], profile["udid"], profile["record"]
+    interface, lan_ip = lan_interface()
+    phone_port = find_pairing_port(profile)
+    if phone_port is None:
+        fail(UNREACHABLE.format(name=name, host=profile["host"]))
+
+    relay = Relay(lan_ip, profile["host"])
+    listen_port = None
+    for port in range(record["port"], record["port"] + PAIRING_PORT_SPAN + 1):
+        if await relay.listen(port, phone_port):
+            listen_port = port
+            break
+    if listen_port is None:
+        fail(f"no free port near {record['port']} on {lan_ip}")
+    if profile.get("last_tunnel_port"):
+        await open_tunnel_ports(relay, profile["last_tunnel_port"] + 1)
+
+    host_label = f"{LABEL}-{udid[-8:].lower()}"
+    # A stand-in left by a bridge that was killed would point at a dead relay.
+    subprocess.run(["pkill", "-f", f"dns-sd .*{host_label}"], check=False)
+    txt = [f"{key}={value}" for key, value in record["txt"].items()]
+    advert = await asyncio.create_subprocess_exec(
+        "dns-sd", "-i", interface, "-P", record["instance"], SERVICE, "local", str(listen_port),
+        f"{host_label}.local", lan_ip, *txt,
+        stdout=asyncio.subprocess.DEVNULL,
+        stderr=asyncio.subprocess.DEVNULL,
+    )
+    say(f"standing in for {name} on {interface} ({lan_ip}:{listen_port}), relaying to {profile['host']}:{phone_port}")
+
+    stop = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        loop.add_signal_handler(sig, stop.set)
+    watcher = asyncio.ensure_future(watch_tunnel_ports(relay, profile))
+    stopped = asyncio.ensure_future(stop.wait())
+    advert_ended = asyncio.ensure_future(advert.wait())
+    background = {watcher: "the log watcher", advert_ended: "the Bonjour stand-in (dns-sd)"}
+
+    async def until_ready():
+        # The first attempt can miss: its tunnel port is not known until the Mac
+        # is already connecting to it. The attempt reveals the port; the next lands.
+        deadline = time.monotonic() + args.timeout
+        while time.monotonic() < deadline:
+            if await device_connects(udid):
+                return True
+            await asyncio.sleep(2)
+        return False
+
+    exit_code = 0
+    try:
+        ready = asyncio.ensure_future(until_ready())
+        done, _ = await asyncio.wait([ready, stopped, *background], return_when=asyncio.FIRST_COMPLETED)
+        if ready in done and ready.result():
+            say(f"ready: {name} is reachable from devicectl and Xcode")
+            if args.ready_file:
+                Path(args.ready_file).write_text(f"{os.getpid()}\n")
+            done, _ = await asyncio.wait([stopped, *background], return_when=asyncio.FIRST_COMPLETED)
+        elif ready in done:
+            heard = "The Mac connected to the stand-in" if relay.accepted else "The Mac never connected to the stand-in"
+            print(
+                f"phone-bridge: {name} did not become reachable in {args.timeout}s. {heard}. "
+                "Check that the phone is unlocked and on Wi-Fi with its VPN connected; if it was "
+                "re-paired or restored since `capture`, capture again on the same network.",
+                file=sys.stderr,
+            )
+            exit_code = 1
+        for task, what in background.items():
+            if task in done:
+                error = task.exception() if task is watcher else None
+                print(f"phone-bridge: {what} stopped{f': {error}' if error else ''}", file=sys.stderr)
+                exit_code = 1
+    finally:
+        for task in (watcher, stopped, advert_ended):
+            task.cancel()
+        if advert.returncode is None:
+            advert.terminate()
+        relay.close()
+        if args.ready_file:
+            Path(args.ready_file).unlink(missing_ok=True)
+    return exit_code
+
+
+# --- commands ----------------------------------------------------------------------
+
+
+def cmd_capture(args):
+    phones = [p for p in paired_iphones() if not args.device or matches(p, args.device)]
+    if len(phones) != 1:
+        names = ", ".join(f"{p['name']} ({p['udid']})" for p in phones) or "none"
+        fail(f"paired iPhones matching {args.device or 'any'}: {names}; pass --device to pick exactly one")
+    phone = phones[0]
+    path = profile_path(phone["udid"])
+    previous = json.loads(path.read_text()) if path.exists() else {}
+    host = args.host or previous.get("host")
+    if not host:
+        fail("pass --host with the phone's VPN address or name (for Tailscale: `tailscale status`)")
+
+    deadline = time.monotonic() + args.wait
+    record = None
+    while record is None:
+        live = advertised_records()
+        for instance in recent_adverts(phone["udid"]):
+            candidate = live.get(instance)
+            if candidate and not candidate["host"].startswith(LABEL):
+                record = {"instance": instance, "port": candidate["port"], "txt": candidate["txt"]}
+                break
+        if record is None and time.monotonic() > deadline:
+            fail(
+                f"{phone['name']} is not advertising on this network. Capture needs the phone on the "
+                "same network as this Mac, unlocked, with no bridge running."
+            )
+    profile = {
+        "udid": phone["udid"],
+        "identifier": phone["identifier"],
+        "name": phone["name"],
+        "host": host,
+        "record": record,
+        "captured_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+    }
+    if previous.get("last_tunnel_port"):
+        profile["last_tunnel_port"] = previous["last_tunnel_port"]
+    save_profile(profile)
+    print(f"saved {phone['name']} ({phone['udid']}): pairing port {record['port']}, reached at {host}")
+    if not answers(host, record["port"]):
+        print(f"warning: {host}:{record['port']} does not answer right now; check the address and the phone's VPN")
+
+
+def cmd_up(args):
+    profile = pick_profile(args.device)
+    STATE.mkdir(parents=True, exist_ok=True)
+    lock = open(STATE / f"{profile['udid']}.lock", "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        fail(f"a bridge for {profile['name']} is already running")
+    sys.exit(asyncio.run(run_bridge(profile, args)))
+
+
+def cmd_probe(args):
+    profile = pick_profile(args.device)
+    if find_pairing_port(profile) is None:
+        fail(UNREACHABLE.format(name=profile["name"], host=profile["host"]))
+    print(f"{profile['name']} answers at {profile['host']}")
+
+
+def cmd_status(args):
+    profiles = saved_profiles()
+    if not profiles:
+        print("no phones saved; run `capture` with the phone on this network")
+        return
+    listed = {p["udid"]: p for p in paired_iphones()}
+    for profile in profiles:
+        phone = listed.get(profile["udid"])
+        nearby = "reachable directly" if phone and phone["reachable"] else "not on this network"
+        away = "answers" if find_pairing_port(profile) else "does not answer"
+        print(f"{profile['name']} ({profile['udid']}): {nearby}; {away} at {profile['host']}; captured {profile['captured_at']}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    commands = parser.add_subparsers(dest="command", required=True)
+
+    capture = commands.add_parser("capture", help="save a phone's Bonjour record while it is on this network")
+    capture.add_argument("--device", default="", help="name or UDID, when more than one iPhone is paired")
+    capture.add_argument("--host", help="the phone's VPN address or name (kept from the last capture if omitted)")
+    capture.add_argument("--wait", type=int, default=45, help="seconds to wait for the phone to advertise")
+    capture.set_defaults(run=cmd_capture)
+
+    up = commands.add_parser("up", help="bridge to a saved phone until interrupted")
+    up.add_argument("--device", default="", help="name or UDID, when more than one phone is saved")
+    up.add_argument("--ready-file", help="written once devicectl reaches the phone, removed on exit")
+    up.add_argument("--timeout", type=int, default=120, help="seconds to wait for the phone to become reachable")
+    up.set_defaults(run=cmd_up)
+
+    probe = commands.add_parser("probe", help="check that a saved phone answers on its VPN address")
+    probe.add_argument("--device", default="")
+    probe.set_defaults(run=cmd_probe)
+
+    status = commands.add_parser("status", help="list saved phones and how each can be reached")
+    status.set_defaults(run=cmd_status)
+
+    args = parser.parse_args()
+    args.run(args)
+
+
+if __name__ == "__main__":
+    main()

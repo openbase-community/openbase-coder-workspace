@@ -17,6 +17,11 @@
 # APNs pushes from production (inbound-call pushes) do not reach it until the
 # phone goes back to a TestFlight build.
 #
+# An iPhone on another network is "unavailable" to devicectl even when a VPN
+# (Tailscale, Openbase VPN) reaches it. If scripts/phone-bridge has that phone
+# saved (`scripts/phone-bridge capture`, once, on this Mac's network), the
+# install goes through the bridge, which runs only for the install.
+#
 # Speed comes from a persistent cache (default ~/Library/Caches/openbase-ship-to-phone,
 # override with OPENBASE_SHIP_CACHE): sources are refreshed with checksum rsync
 # so unchanged files keep their mtimes, DerivedData/Gradle outputs persist, so
@@ -121,34 +126,56 @@ import json, sys
 want = sys.argv[2].lower()
 devs = []
 for d in json.load(open(sys.argv[1]))["result"]["devices"]:
-    if d.get("hardwareProperties", {}).get("platform") != "iOS":
+    hw, conn = d.get("hardwareProperties", {}), d.get("connectionProperties", {})
+    if hw.get("platform") != "iOS" or hw.get("reality") != "physical":
         continue
-    ids = [d["identifier"], d["hardwareProperties"].get("udid", "")]
+    ids = [d["identifier"], hw.get("udid", "")]
     name = d["deviceProperties"]["name"]
-    ok = d.get("connectionProperties", {}).get("pairingState") == "paired" \
-        and d.get("connectionProperties", {}).get("tunnelState") != "unavailable"
     if want and want not in [i.lower() for i in ids] and want not in name.lower():
         continue
-    if ok:
-        devs.append((d["hardwareProperties"]["udid"], name, d["hardwareProperties"].get("marketingName", "")))
-if len(devs) != 1:
-    print("matching paired iOS devices: " + (", ".join(f"{n} ({m}, {u})" for u, n, m in devs) or "none"), file=sys.stderr)
+    if conn.get("pairingState") == "paired":
+        reach = "away" if conn.get("tunnelState") == "unavailable" else "direct"
+        devs.append((hw["udid"], name, hw.get("marketingName", ""), reach))
+# A phone on this network wins; one that is away is used only when it is the
+# only match (it is installed to through scripts/phone-bridge).
+direct = [d for d in devs if d[3] == "direct"]
+picked = direct if direct else devs
+if len(picked) != 1:
+    print("matching paired iOS devices: " + (", ".join(f"{n} ({m}, {u}, {r})" for u, n, m, r in picked) or "none"), file=sys.stderr)
     print("pass --device NAME|UDID to pick exactly one", file=sys.stderr)
     sys.exit(1)
-print("\t".join(devs[0]))
+print("\t".join(picked[0]))
 PY
 }
 
+# Bridge to a phone on another network for the rest of this run.
+start_phone_bridge() { # udid
+    local ready="$CACHE/phone-bridge.ready" pid
+    rm -f "$ready"
+    "$SCRIPT_DIR/phone-bridge" up --device "$1" --ready-file "$ready" >"$CACHE/logs/phone-bridge.log" 2>&1 &
+    pid=$!
+    trap "kill $pid 2>/dev/null || true" EXIT
+    until [[ -e "$ready" ]]; do
+        kill -0 "$pid" 2>/dev/null || { tail -5 "$CACHE/logs/phone-bridge.log" >&2; return 1; }
+        sleep 1
+    done
+}
+
 ship_ios() {
-    local scheme bundle udid name model
+    local scheme bundle udid name model reach
     if [[ "$BACKEND" == production ]]; then
         scheme=Openbase; bundle=com.openbase.coder
     else
         scheme=OpenbaseFieldTest; bundle=com.openbase.coder.field-test
     fi
     if [[ "$INSTALL" == 1 ]]; then
-        IFS=$'\t' read -r udid name model < <(resolve_ios_device)
+        IFS=$'\t' read -r udid name model reach < <(resolve_ios_device)
         step "device: ${name} (${model}, ${udid})"
+        if [[ "$reach" == away ]]; then
+            # Fail before the build, not after it, if the phone cannot be reached.
+            "$SCRIPT_DIR/phone-bridge" probe --device "$udid"
+            step "not on this network: installing through scripts/phone-bridge"
+        fi
     fi
 
     step "syncing sources"
@@ -187,7 +214,8 @@ ship_ios() {
     fi
 
     local dest="generic/platform=iOS" build_no
-    [[ "$INSTALL" == 1 ]] && dest="id=${udid}"
+    # xcodebuild cannot build for a device it does not see; a generic build installs the same.
+    [[ "$INSTALL" == 1 && "$reach" == direct ]] && dest="id=${udid}"
     build_no="$(date +%s)"
     step "xcodebuild ${scheme} (build ${build_no})"
     ( cd "$ios" && locked xcodebuild -workspace Openbase.xcworkspace -scheme "$scheme" \
@@ -202,6 +230,10 @@ ship_ios() {
     step "built ${app}"
     [[ "$INSTALL" == 1 ]] || return 0
 
+    if [[ "$reach" == away ]]; then
+        step "bridging to ${name}"
+        start_phone_bridge "$udid"
+    fi
     step "installing ${bundle} on ${name}"
     xcrun devicectl device install app --device "$udid" "$app" >"$CACHE/logs/install.log" 2>&1 \
         || { tail -20 "$CACHE/logs/install.log"; return 1; }
